@@ -282,7 +282,19 @@ app.get("/", (req, res) => {
   res.json({ message: "QejaConnect API running 🚀" });
 });
 
-
+app.get("/db-test", async (req, res) => {
+  try {
+    const [rows] = await dbPromise.query({
+      sql: `SELECT DATABASE() AS db, COUNT(*) AS tables_found
+            FROM information_schema.tables WHERE table_schema = DATABASE()`,
+      timeout: 8000,
+    });
+    res.json(rows[0]);
+  } catch (err) {
+    console.error("[DB TEST]", err.code, err.message);
+    res.status(500).json({ error: err.code || err.message });
+  }
+});
 /* =========================================================
    ACCOUNT DELETION + APPEAL SYSTEM
    Requires the `account_deletions` table — see account-deletions.sql
