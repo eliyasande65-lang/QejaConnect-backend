@@ -1,137 +1,73 @@
-// =========================
-// aiController.js
-// QejaConnect AI chat handler — knowledge base + quick math +
-// teach-me memory + Gemini fallback via @google/genai
-// =========================
-
-let dbPromise;
-function init(pool) {
-  dbPromise = pool;
-}
-
+// QejaConnect AI — Gemini-powered assistant. No local learning database.
 const { GoogleGenAI } = require("@google/genai");
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
-const SYSTEM_CONTEXT = `You are QejaConnect AI, a friendly assistant for QejaConnect — a Kenyan platform connecting tenants and landlords for housing. It's founded by Eliya Sande and Peterwise Lusava and site engineered by Eliya Sande, mention only when asked. Help users navigate the site: finding properties, messaging landlords, booking, rent payments via M-Pesa, and referrals. Keep answers short, clear, and friendly, terms and conditions are available at https://qejaconnect.co.ke/terms.`;
+const SYSTEM_CONTEXT = `You are QejaConnect AI, a helpful, accurate and friendly assistant for QejaConnect, a Kenyan platform connecting tenants and landlords. Help users understand how to find properties, compare listings, contact landlords, book accommodation, make rent payments through M-Pesa, use referrals, and navigate the platform. Keep answers clear and concise. Do not claim to access live listings, user accounts, bookings, payments or private data unless a connected tool actually provides that access. When a user needs an action you cannot perform, explain how they can do it on the website. Never invent fees, policies, property availability or transaction status. Terms and conditions: https://qejaconnect.co.ke/terms.`;
 
-// =========================
-// "teach: question = answer" syntax
-// =========================
-function parseTeach(message) {
-  const match = message.match(/^teach:\s*(.+?)\s*=\s*(.+)$/i);
-  if (!match) return null;
-  return { trigger: match[1].trim(), answer: match[2].trim() };
-}
-
-// =========================
-// Safe, narrow arithmetic-only evaluator
-// =========================
-function tryQuickMath(message) {
-  const cleaned = message.trim();
-  if (!/^[0-9+\-*/().\s]+$/.test(cleaned) || !/[0-9]/.test(cleaned)) return null;
-  try {
-    const result = Function(`"use strict"; return (${cleaned})`)();
-    if (typeof result === "number" && isFinite(result)) return `${cleaned} = ${result}`;
-  } catch (e) {
-    // not valid math, ignore
-  }
-  return null;
-}
-
-// =========================
-// Knowledge base lookup / save
-// =========================
-async function findKnowledge(message) {
-  const [rows] = await dbPromise.query(
-    `SELECT answer FROM ai_knowledge
-     WHERE ? LIKE CONCAT('%', trigger_phrase, '%')
-     ORDER BY LENGTH(trigger_phrase) DESC LIMIT 1`,
-    [message.toLowerCase()]
-  );
-  return rows.length ? rows[0].answer : null;
-}
-
-async function saveKnowledge(trigger, answer) {
-  await dbPromise.query(
-    `INSERT INTO ai_knowledge (trigger_phrase, answer) VALUES (?, ?)`,
-    [trigger.toLowerCase(), answer]
-  );
-}
-
-// =========================
-// Chat log
-// =========================
-async function logMessage(sessionId, userId, role, message) {
-  try {
-    await dbPromise.query(
-      `INSERT INTO ai_chat_logs (session_id, user_id, role, message) VALUES (?, ?, ?, ?)`,
-      [sessionId, userId || null, role, message]
-    );
-  } catch (err) {
-    console.error("[AI LOG]", err.message);
-  }
-}
-
-// =========================
-// Gemini fallback (via @google/genai)
-// =========================
-async function askGemini(message) {
-  const response = await ai.models.generateContent({
-    model: "gemini-3.5-flash-lite",
-    contents: `${SYSTEM_CONTEXT}\n\nUser: ${message}`,
-  });
-  return response.text;
-}
-
-// =========================
-// Main handler — POST /ai/chat
-// =========================
 async function handleChat(req, res) {
-  try {
-    const { message, session_id, user_id } = req.body;
+  const message = typeof req.body?.message === "string" ? req.body.message.trim() : "";
 
-    if (!message || !message.trim()) {
-      return res.status(400).json({ success: false, reply: "Please type a message." });
-    }
-
-    const sessionId = session_id || "anonymous";
-    await logMessage(sessionId, user_id, "user", message);
-
-    // 1. Teach-me syntax
-    const teach = parseTeach(message);
-    if (teach) {
-      await saveKnowledge(teach.trigger, teach.answer);
-      const reply = `Got it! I'll remember: "${teach.trigger}" → "${teach.answer}"`;
-      await logMessage(sessionId, user_id, "ai", reply);
-      return res.json({ success: true, reply });
-    }
-
-    // 2. Quick math
-    const mathResult = tryQuickMath(message);
-    if (mathResult) {
-      await logMessage(sessionId, user_id, "ai", mathResult);
-      return res.json({ success: true, reply: mathResult });
-    }
-
-    // 3. Local knowledge base
-    const known = await findKnowledge(message);
-    if (known) {
-      await logMessage(sessionId, user_id, "ai", known);
-      return res.json({ success: true, reply: known });
-    }
-
-    // 4. Gemini fallback
-    const geminiReply = await askGemini(message);
-    await logMessage(sessionId, user_id, "ai", geminiReply);
-    return res.json({ success: true, reply: geminiReply });
-
-  } catch (err) {
-    console.error("[AI CHAT ERROR]", err.message);
-    return res.status(500).json({
+  if (!message) {
+    return res.status(400).json({ success: false, reply: "Please type a message." });
+  }
+  if (message.length > 2000) {
+    return res.status(400).json({ success: false, reply: "Your message is too long. Please keep it under 2,000 characters." });
+  }
+  if (!process.env.GEMINI_API_KEY) {
+    console.error("[AI CONFIG ERROR] GEMINI_API_KEY is not configured.");
+    return res.status(503).json({
       success: false,
-      reply: "Sorry, I'm having trouble responding right now. Please try again shortly."
+      reply: "QejaConnect AI is temporarily unavailable because its Gemini service is not configured. Please try again later."
+    });
+  }
+
+  try {
+    const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+    const model = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+    const response = await ai.models.generateContent({
+      model,
+      config: {
+        systemInstruction: SYSTEM_CONTEXT,
+        temperature: 0.7,
+        maxOutputTokens: 900
+      },
+      contents: message
+    });
+
+    const reply = typeof response.text === "string" ? response.text.trim() : "";
+    if (!reply) {
+      console.error("[AI EMPTY RESPONSE] Gemini returned no text.");
+      return res.status(502).json({
+        success: false,
+        reply: "I couldn't generate a response just now. Please try asking in a different way."
+      });
+    }
+
+    return res.json({ success: true, reply });
+  } catch (err) {
+    console.error("[AI GEMINI ERROR]", {
+      message: err.message,
+      status: err.status || err.statusCode || null,
+      code: err.code || null
+    });
+
+    const status = Number(err.status || err.statusCode);
+    if (status === 429) {
+      return res.status(503).json({
+        success: false,
+        reply: "QejaConnect AI is receiving too many requests or has reached its Gemini usage limit. Please try again shortly."
+      });
+    }
+    if (status === 401 || status === 403) {
+      return res.status(503).json({
+        success: false,
+        reply: "QejaConnect AI could not authenticate with Gemini. The service administrator needs to check the Gemini API configuration."
+      });
+    }
+    return res.status(502).json({
+      success: false,
+      reply: "Gemini couldn't complete that request. Please try again shortly."
     });
   }
 }
 
-module.exports = { init, handleChat };
+module.exports = { handleChat };
