@@ -187,10 +187,7 @@ const db = mysql.createPool({
 
 const dbPromise = db.promise();
 
-const aiController = require('./aiController');
-const aiRoutes      = require('./ai.routes');
-
-aiController.init(dbPromise);
+const aiRoutes = require('./ai.routes');
 app.use('/ai', aiRoutes);
 db.getConnection((err, connection) => {
   if (err) console.log("DB Error:", err.message);
